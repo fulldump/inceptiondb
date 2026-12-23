@@ -44,6 +44,23 @@ func init() {
 		connor.Register(&aliasOperator{name: alias, target: target})
 		filterOperators[alias] = true
 	}
+	connor.Register(&containsOperator{})
+}
+
+// containsOperator replaces the one of connor, which fails on a field that is
+// not a string: like the comparison operators, a document whose field has
+// another type does not match (instead of ending the query there).
+type containsOperator struct{}
+
+func (o *containsOperator) Name() string { return "contains" }
+
+func (o *containsOperator) Evaluate(condition, data interface{}) (bool, error) {
+	c, ok := condition.(string)
+	if !ok {
+		return false, fmt.Errorf("$contains needs a string")
+	}
+	d, ok := data.(string)
+	return ok && strings.Contains(d, c), nil
 }
 
 type aliasOperator struct{ name, target string }
@@ -65,16 +82,47 @@ func ValidFilterOperators() []string {
 	return ops
 }
 
+// validateOperand checks the value given to an operator, so that evaluating a
+// valid filter never fails, whatever the documents contain.
+func validateOperand(op string, v interface{}) error {
+	ok, want := true, ""
+	switch op {
+	case "and", "or", "in", "nin":
+		_, ok = v.([]interface{})
+		want = "an array"
+	case "gt", "ge", "gte", "lt", "le", "lte":
+		switch v.(type) {
+		case string, float64:
+		default:
+			ok = false
+		}
+		want = "a string or a number"
+	case "contains":
+		_, ok = v.(string)
+		want = "a string"
+	}
+	if !ok {
+		return &invalidFilterError{fmt.Sprintf("filter operator '$%s' needs %s", op, want)}
+	}
+	return nil
+}
+
 // validateFilter checks every operator of a filter (keys starting with "$",
-// at any depth) before any document is read, so a typo is reported even on
-// an empty collection and before :patch or :remove change anything.
+// at any depth) and its operand before any document is read, so a mistake is
+// reported even on an empty collection and before :patch or :remove change
+// anything.
 func validateFilter(filter interface{}) error {
 	switch f := filter.(type) {
 	case map[string]interface{}:
 		for k, v := range f {
-			if strings.HasPrefix(k, "$") && !filterOperators[k[1:]] {
-				return &invalidFilterError{fmt.Sprintf("unknown filter operator '%s'; valid operators: %s",
-					k, strings.Join(ValidFilterOperators(), ", "))}
+			if strings.HasPrefix(k, "$") {
+				if !filterOperators[k[1:]] {
+					return &invalidFilterError{fmt.Sprintf("unknown filter operator '%s'; valid operators: %s",
+						k, strings.Join(ValidFilterOperators(), ", "))}
+				}
+				if err := validateOperand(k[1:], v); err != nil {
+					return err
+				}
 			}
 			if err := validateFilter(v); err != nil {
 				return err

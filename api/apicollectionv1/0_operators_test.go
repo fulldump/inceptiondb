@@ -57,3 +57,35 @@ func TestTraverseRejectsUnknownOperators(t *testing.T) {
 		}
 	}
 }
+
+// Documents with fields of other types never end a query: they do not match.
+func TestTraverseMixedTypes(t *testing.T) {
+	col := newTestCollection(t)
+	for _, doc := range []string{
+		`{"id":"1","v":7}`, `{"id":"2","v":["a","b"]}`, `{"id":"3"}`, `{"id":"4","v":{"x":1}}`, `{"id":"5","v":"hello"}`,
+	} {
+		if _, err := col.Insert([]byte(doc), false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for filter, want := range map[string]int{
+		`{"v":{"$contains":"ell"}}`: 1,
+		`{"v":{"$gte":"h"}}`:        1,
+		`{"v":{"$lte":7}}`:          1,
+		`{"v":{"$in":["a",7]}}`:     2,
+	} {
+		n := 0
+		err := traverse([]byte(`{"limit":-1,"filter":`+filter+`}`), col, func(int64, []byte) bool { n++; return true })
+		if err != nil || n != want {
+			t.Errorf("%s: n=%d err=%v, want %d", filter, n, err, want)
+		}
+	}
+	for _, filter := range []string{
+		`{"v":{"$contains":1}}`, `{"v":{"$in":"a"}}`, `{"$or":{"v":1}}`, `{"v":{"$gt":null}}`, `{"v":{"$gt":[1]}}`,
+	} {
+		err := traverse([]byte(`{"filter":`+filter+`}`), col, func(int64, []byte) bool { return true })
+		if !errors.Is(err, ErrInvalidFilter) || !strings.Contains(err.Error(), "needs a") {
+			t.Errorf("%s: err=%v, want an invalid operand", filter, err)
+		}
+	}
+}
