@@ -61,7 +61,9 @@ func patch(ctx context.Context, w http.ResponseWriter, r *http.Request) error {
 	}
 
 	var result error
-	traverse(requestBody, col, func(id int64, payload []byte) bool {
+	visited := 0
+	err = traverse(requestBody, col, func(id int64, payload []byte) bool {
+		visited++
 
 		updated, err := col.PatchDeferred(id, plan)
 		if err != nil {
@@ -90,5 +92,14 @@ func patch(ctx context.Context, w http.ResponseWriter, r *http.Request) error {
 	if result != nil {
 		return result
 	}
-	return commit()
+	if visited == 0 && IsClientQueryError(err) {
+		// the filter is validated before reading any document: nothing
+		// was patched
+		writeQueryErrorStatus(w)
+		return err
+	}
+	if commitErr := commit(); commitErr != nil {
+		return commitErr
+	}
+	return err
 }

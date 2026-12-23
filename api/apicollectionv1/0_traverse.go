@@ -29,6 +29,9 @@ func traverse(requestBody []byte, col *collection.Collection, f func(id int64, p
 	if err != nil {
 		return err
 	}
+	if err := validateFilter(options.Filter); err != nil {
+		return err
+	}
 
 	hasFilter := len(options.Filter) > 0
 
@@ -57,6 +60,7 @@ func traverse(requestBody []byte, col *collection.Collection, f func(id int64, p
 
 	skip := options.Skip
 	limit := options.Limit
+	var matchErr error
 	iterator := func(id int64, payload []byte) bool {
 		if limit == 0 {
 			return false
@@ -77,8 +81,7 @@ func traverse(requestBody []byte, col *collection.Collection, f func(id int64, p
 
 			match, err := connor.Match(options.Filter, rowData)
 			if err != nil {
-				// todo: handle error?
-				// return fmt.Errorf("match: %w", err)
+				matchErr = &invalidFilterError{"filter: " + err.Error()}
 				return false
 			}
 			if !match {
@@ -98,7 +101,7 @@ func traverse(requestBody []byte, col *collection.Collection, f func(id int64, p
 	// Fullscan
 	if options.Index == nil {
 		traverseFullscan(col, iterator)
-		return nil
+		return matchErr
 	}
 
 	indexes := col.ListIndexes()
@@ -108,7 +111,10 @@ func traverse(requestBody []byte, col *collection.Collection, f func(id int64, p
 	}
 
 	_ = index
-	return col.TraverseIndex(*options.Index, requestBody, iterator)
+	if err := col.TraverseIndex(*options.Index, requestBody, iterator); err != nil {
+		return err
+	}
+	return matchErr
 }
 
 func traverseFullscan(col *collection.Collection, f func(id int64, payload []byte) bool) error {

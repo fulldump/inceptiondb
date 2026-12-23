@@ -57,7 +57,9 @@ func remove(ctx context.Context, w http.ResponseWriter, r *http.Request) error {
 
 	var result error
 
-	traverse(requestBody, col, func(id int64, payload []byte) bool {
+	visited := 0
+	traverseErr := traverse(requestBody, col, func(id int64, payload []byte) bool {
+		visited++
 		err := col.DeleteDeferred(id)
 		if err != nil {
 			result = err
@@ -81,8 +83,17 @@ func remove(ctx context.Context, w http.ResponseWriter, r *http.Request) error {
 		return true
 	})
 
+	if visited == 0 && IsClientQueryError(traverseErr) {
+		// the filter is validated before reading any document: nothing
+		// was removed
+		writeQueryErrorStatus(w)
+		return traverseErr
+	}
 	if commitErr := commit(); result == nil {
 		result = commitErr
+	}
+	if result == nil {
+		result = traverseErr
 	}
 	return result
 }

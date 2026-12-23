@@ -132,6 +132,27 @@ func Acceptance(a *biff.A, apiRequest func(method, path string) *apitest.Request
 			biff.AssertEqual(fmt.Sprint(resp.BodyJson().(JSON)["total"]), "0")
 		})
 
+		a.Alternative("Unknown filter operator", func(a *biff.A) {
+			apiRequest("POST", "/collections/my-collection:insert").
+				WithBodyJson(JSON{"id": "1", "n": 1}).Do()
+
+			for _, action := range []string{"find", "patch", "remove"} {
+				resp := apiRequest("POST", "/collections/my-collection:"+action).
+					WithBodyJson(JSON{
+						"filter": JSON{"n": JSON{"$gteq": 0}},
+						"patch":  JSON{"n": 2},
+					}).Do()
+				biff.AssertEqual(resp.StatusCode, http.StatusBadRequest)
+				biff.AssertEqual(strings.Contains(resp.BodyString(), "unknown filter operator '$gteq'"), true)
+			}
+
+			// nothing was patched or removed
+			resp := apiRequest("POST", "/collections/my-collection:find").
+				WithBodyJson(JSON{"filter": JSON{"n": JSON{"$gte": 1}}}).Do()
+			biff.AssertEqual(resp.StatusCode, http.StatusOK)
+			biff.AssertEqualJson(resp.BodyJson(), JSON{"id": "1", "n": 1})
+		})
+
 		a.Alternative("Insert - duplicate names", func(a *biff.A) {
 			for _, doc := range []string{`{"k":1,"k":2}`, `{"a":{"k":1,"k":2}}`} {
 				resp := apiRequest("POST", "/collections/my-collection:insert").

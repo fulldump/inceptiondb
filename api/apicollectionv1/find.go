@@ -3,7 +3,6 @@ package apicollectionv1
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 
@@ -38,8 +37,8 @@ func find(ctx context.Context, w http.ResponseWriter, r *http.Request) error {
 		w.Write([]byte("\n"))
 		return true
 	})
-	if errors.Is(err, ErrUnknownIndex) {
-		w.WriteHeader(http.StatusBadRequest)
+	if IsClientQueryError(err) {
+		writeQueryErrorStatus(w)
 	}
 	return err
 }
