@@ -24,9 +24,22 @@ func traverse(requestBody []byte, col *collection.Collection, f func(id int64, p
 // DeleteIfDeferred), and to return whether it was taken. The ones that were
 // not do not count for the limit.
 func traverseForUpdate(requestBody []byte, col *collection.Collection, f func(id int64, matches func(payload []byte) bool) (taken, next bool)) error {
-	return traverseQuery(requestBody, col, true, func(id int64, _ []byte, matches func([]byte) bool) (bool, bool) {
+	// Payloads are never modified in place, every write stores a new one: the
+	// same slice as when it was found needs no second check.
+	var found []byte
+	var check func([]byte) bool
+	matches := func(payload []byte) bool {
+		return sameSlice(payload, found) || check(payload)
+	}
+	return traverseQuery(requestBody, col, true, func(id int64, payload []byte, current func([]byte) bool) (bool, bool) {
+		found, check = payload, current
 		return f(id, matches)
 	})
+}
+
+// sameSlice tells whether a and b are the same memory, not just equal bytes.
+func sameSlice(a, b []byte) bool {
+	return len(a) == len(b) && len(a) > 0 && &a[0] == &b[0]
 }
 
 func traverseQuery(requestBody []byte, col *collection.Collection, update bool, f func(id int64, payload []byte, matches func([]byte) bool) (taken, next bool)) error {
