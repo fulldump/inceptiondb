@@ -13,6 +13,23 @@ import (
 )
 
 func traverse(requestBody []byte, col *collection.Collection, f func(id int64, payload []byte) bool) error {
+	return traverseQuery(requestBody, col, false, func(id int64, payload []byte, _ func([]byte) bool) (bool, bool) {
+		return true, f(id, payload)
+	})
+}
+
+// traverseForUpdate calls f with the documents of a query that f changes. The
+// document may have changed since it was found: f has to check it again with
+// matches and the document locked (Collection.PatchIfDeferred and
+// DeleteIfDeferred), and to return whether it was taken. The ones that were
+// not do not count for the limit.
+func traverseForUpdate(requestBody []byte, col *collection.Collection, f func(id int64, matches func(payload []byte) bool) (taken, next bool)) error {
+	return traverseQuery(requestBody, col, true, func(id int64, _ []byte, matches func([]byte) bool) (bool, bool) {
+		return f(id, matches)
+	})
+}
+
+func traverseQuery(requestBody []byte, col *collection.Collection, update bool, f func(id int64, payload []byte, matches func([]byte) bool) (taken, next bool)) error {
 
 	options := &struct {
 		Index  *string
@@ -61,46 +78,51 @@ func traverse(requestBody []byte, col *collection.Collection, f func(id int64, p
 	skip := options.Skip
 	limit := options.Limit
 	var matchErr error
-	iterator := func(id int64, payload []byte) bool {
+	matchFilter := func(payload []byte) bool {
+		if !hasFilter {
+			return true
+		}
+
+		// Fast path for simple equality queries
+		if isSimple {
+			return simpleFilter.match(payload)
+		}
+
+		// Slow path via json.Unmarshal and connor
+		rowData := map[string]interface{}{}
+		json.Unmarshal(payload, &rowData) // todo: handle error here?
+
+		match, err := connor.Match(options.Filter, rowData)
+		if err != nil {
+			matchErr = &invalidFilterError{"filter: " + err.Error()}
+			return false
+		}
+		return match
+	}
+
+	iterator := func(id int64, payload []byte, matches func([]byte) bool) bool {
 		if limit == 0 {
 			return false
 		}
-
-		if hasFilter {
-			// Fast path for simple equality queries
-			if isSimple {
-				if !simpleFilter.match(payload) {
-					return true
-				}
-				goto evaluate
-			}
-
-			// Slow path via json.Unmarshal and connor
-			rowData := map[string]interface{}{}
-			json.Unmarshal(payload, &rowData) // todo: handle error here?
-
-			match, err := connor.Match(options.Filter, rowData)
-			if err != nil {
-				matchErr = &invalidFilterError{"filter: " + err.Error()}
-				return false
-			}
-			if !match {
-				return true
-			}
+		if !matchFilter(payload) {
+			return matchErr == nil
 		}
-
-	evaluate:
 		if skip > 0 {
 			skip--
 			return true
 		}
-		limit--
-		return f(id, payload)
+		taken, next := f(id, payload, matches)
+		if taken {
+			limit--
+		}
+		return next && matchErr == nil
 	}
 
 	// Fullscan
 	if options.Index == nil {
-		traverseFullscan(col, iterator)
+		traverseFullscan(col, func(id int64, payload []byte) bool {
+			return iterator(id, payload, matchFilter)
+		})
 		return matchErr
 	}
 
@@ -111,7 +133,18 @@ func traverse(requestBody []byte, col *collection.Collection, f func(id int64, p
 	}
 
 	_ = index
-	if err := col.TraverseIndex(*options.Index, requestBody, iterator); err != nil {
+	if update {
+		err = col.TraverseIndexForUpdate(*options.Index, requestBody, func(id int64, payload []byte, matchesIndex func([]byte) bool) bool {
+			return iterator(id, payload, func(payload []byte) bool {
+				return matchesIndex(payload) && matchFilter(payload)
+			})
+		})
+	} else {
+		err = col.TraverseIndex(*options.Index, requestBody, func(id int64, payload []byte) bool {
+			return iterator(id, payload, nil)
+		})
+	}
+	if err != nil {
 		return err
 	}
 	return matchErr

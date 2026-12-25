@@ -45,6 +45,12 @@ type Index interface {
 	Size() int64
 }
 
+// indexMatcher is implemented by the indexes that can tell whether a document
+// is among the ones Traverse looks for with the same options.
+type indexMatcher interface {
+	matcher(options []byte) func(data []byte) bool
+}
+
 // indexEntryOverhead is a rough estimate of what an entry costs in a Go
 // container besides its key: headers, pointers and buckets.
 const indexEntryOverhead = 48
@@ -193,6 +199,15 @@ func (i *IndexMap) Traverse(optionsData []byte, f func(id int64, data []byte) bo
 	}
 
 	f(entry.ID, nil)
+}
+
+func (i *IndexMap) matcher(optionsData []byte) func(data []byte) bool {
+	options := &IndexMapTraverse{}
+	_ = json.Unmarshal(optionsData, options)
+	return func(data []byte) bool {
+		keys, _, _ := i.keys(data)
+		return slices.Contains(keys, options.Value)
+	}
 }
 
 func (i *IndexMap) GetType() string {
@@ -488,87 +503,142 @@ func (b *IndexBtree) buildBound(bound map[string]interface{}, lower bool) *RowOr
 	return &RowOrdered{ID: id, Values: values}
 }
 
-func (b *IndexBtree) Traverse(optionsData []byte, f func(id int64, data []byte) bool) {
+// btreeRange is the part of the index a traversal goes through.
+type btreeRange struct {
+	options                        *IndexBTreeOptions
+	reverse                        bool
+	lower, upper                   *RowOrdered // nil: no bound
+	lowerExclusive, upperExclusive bool
+}
+
+func (b *IndexBtree) newRange(optionsData []byte) *btreeRange {
 	options := &IndexBtreeTraverse{}
 	_ = json.Unmarshal(optionsData, options)
 
+	r := &btreeRange{options: b.Options, reverse: options.Reverse}
+
 	lowerBound := options.From
-	lowerExclusive := false
 	if len(options.FromExclusive) > 0 {
 		lowerBound = options.FromExclusive
-		lowerExclusive = true
+		r.lowerExclusive = true
+	}
+	if len(lowerBound) > 0 {
+		r.lower = b.buildBound(lowerBound, true)
 	}
 
 	upperBound := options.To
-	upperExclusive := false
 	if len(options.ToExclusive) > 0 {
 		upperBound = options.ToExclusive
-		upperExclusive = true
+		r.upperExclusive = true
 	}
-
-	hasLower := len(lowerBound) > 0
-	hasUpper := len(upperBound) > 0
-
-	var pivotLower *RowOrdered
-	if hasLower {
-		pivotLower = b.buildBound(lowerBound, true)
+	if len(upperBound) > 0 {
+		r.upper = b.buildBound(upperBound, false)
 	}
+	return r
+}
 
-	var pivotUpper *RowOrdered
-	if hasUpper {
-		pivotUpper = b.buildBound(upperBound, false)
+func (r *btreeRange) belowLower(values []interface{}) bool {
+	if r.lower == nil {
+		return false
 	}
+	cmp := compareTupleValues(r.options, values, r.lower.Values)
+	return cmp < 0 || (cmp == 0 && r.lowerExclusive)
+}
 
-	iterator := func(r *RowOrdered) bool {
-		if !options.Reverse {
-			if hasLower {
-				cmp := compareTupleValues(b.Options, r.Values, pivotLower.Values)
-				if cmp < 0 || (cmp == 0 && lowerExclusive) {
-					return true
-				}
-			}
+func (r *btreeRange) aboveUpper(values []interface{}) bool {
+	if r.upper == nil {
+		return false
+	}
+	cmp := compareTupleValues(r.options, values, r.upper.Values)
+	return cmp > 0 || (cmp == 0 && r.upperExclusive)
+}
 
-			if hasUpper {
-				cmp := compareTupleValues(b.Options, r.Values, pivotUpper.Values)
-				if cmp > 0 || (cmp == 0 && upperExclusive) {
-					return false
-				}
+// walk calls f with the entries of the range, in order, from the start of the
+// range or from an entry on (included). Must be called with the lock held.
+func (r *btreeRange) walk(tree *btree.BTreeG[*RowOrdered], from *RowOrdered, f func(*RowOrdered) bool) {
+	if r.reverse {
+		iterator := func(row *RowOrdered) bool {
+			if r.aboveUpper(row.Values) {
+				return true
 			}
-		} else {
-			if hasUpper {
-				cmp := compareTupleValues(b.Options, r.Values, pivotUpper.Values)
-				if cmp > 0 || (cmp == 0 && upperExclusive) {
-					return true
-				}
-			}
-
-			if hasLower {
-				cmp := compareTupleValues(b.Options, r.Values, pivotLower.Values)
-				if cmp < 0 || (cmp == 0 && lowerExclusive) {
-					return false
-				}
-			}
+			return !r.belowLower(row.Values) && f(row)
 		}
-
-		return f(r.ID, nil)
+		if from == nil {
+			from = r.upper
+		}
+		if from == nil {
+			tree.Descend(iterator)
+			return
+		}
+		tree.DescendLessOrEqual(from, iterator)
+		return
 	}
+
+	iterator := func(row *RowOrdered) bool {
+		if r.belowLower(row.Values) {
+			return true
+		}
+		return !r.aboveUpper(row.Values) && f(row)
+	}
+	if from == nil {
+		from = r.lower
+	}
+	if from == nil {
+		tree.Ascend(iterator)
+		return
+	}
+	tree.AscendGreaterOrEqual(from, iterator)
+}
+
+func (b *IndexBtree) Traverse(optionsData []byte, f func(id int64, data []byte) bool) {
+	r := b.newRange(optionsData)
 
 	b.RWmutex.RLock()
 	defer b.RWmutex.RUnlock()
 
-	if options.Reverse {
-		if hasUpper {
-			b.Btree.DescendLessOrEqual(pivotUpper, iterator)
-		} else {
-			b.Btree.Descend(iterator)
-		}
-		return
-	}
+	r.walk(b.Btree, nil, func(row *RowOrdered) bool {
+		return f(row.ID, nil)
+	})
+}
 
-	if hasLower {
-		b.Btree.AscendGreaterOrEqual(pivotLower, iterator)
-	} else {
-		b.Btree.Ascend(iterator)
+// traverseUnlocked calls f without holding the lock, so that f can change the
+// index. Entries are read in batches that start small, because most updates
+// want one document. No id is visited twice.
+func (b *IndexBtree) traverseUnlocked(optionsData []byte, f func(id int64) bool) {
+	r := b.newRange(optionsData)
+	seen := map[int64]struct{}{}
+
+	var last *RowOrdered
+	for size := 16; ; size = min(size*4, 1024) {
+		batch := make([]*RowOrdered, 0, size+1)
+		b.RWmutex.RLock()
+		r.walk(b.Btree, last, func(row *RowOrdered) bool {
+			batch = append(batch, row)
+			return len(batch) <= size // one more than size: last may be repeated
+		})
+		b.RWmutex.RUnlock()
+
+		for _, row := range batch {
+			if _, ok := seen[row.ID]; ok {
+				continue
+			}
+			seen[row.ID] = struct{}{}
+			if !f(row.ID) {
+				return
+			}
+		}
+		if len(batch) <= size {
+			return
+		}
+		last = batch[len(batch)-1]
+	}
+}
+
+func (b *IndexBtree) matcher(optionsData []byte) func(data []byte) bool {
+	r := b.newRange(optionsData)
+	return func(data []byte) bool {
+		values, indexed, _ := b.values(data)
+		return indexed && !r.belowLower(values) && !r.aboveUpper(values)
 	}
 }
 
@@ -692,6 +762,25 @@ func (i *IndexFTS) Traverse(optionsData []byte, f func(id int64, data []byte) bo
 				return
 			}
 		}
+	}
+}
+
+func (i *IndexFTS) matcher(optionsData []byte) func(data []byte) bool {
+	options := &IndexFTSTraverse{}
+	_ = json.Unmarshal(optionsData, options)
+	wanted := i.tokenize(options.Match)
+	return func(data []byte) bool {
+		val, dt, err := simdscan.GetField(data, i.Options.Field)
+		if err != nil || dt != simdscan.TypeString {
+			return false
+		}
+		tokens := i.tokenize(string(val))
+		for _, token := range wanted {
+			if !slices.Contains(tokens, token) {
+				return false
+			}
+		}
+		return len(wanted) > 0
 	}
 }
 

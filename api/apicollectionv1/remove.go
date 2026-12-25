@@ -58,18 +58,22 @@ func remove(ctx context.Context, w http.ResponseWriter, r *http.Request) error {
 	var result error
 
 	visited := 0
-	traverseErr := traverse(requestBody, col, func(id int64, payload []byte) bool {
-		visited++
-		err := col.DeleteDeferred(id)
+	traverseErr := traverseForUpdate(requestBody, col, func(id int64, matches func([]byte) bool) (taken, next bool) {
+		payload, ok, err := col.DeleteIfDeferred(id, matches)
 		if err != nil {
+			visited++
 			result = err
-			return false
+			return true, false
 		}
+		if !ok {
+			return false, true // another request changed or removed it first
+		}
+		visited++
 
 		if !durable {
 			w.Write(payload)
 			w.Write([]byte("\n"))
-			return true
+			return true, true
 		}
 
 		acks.Write(payload)
@@ -77,10 +81,10 @@ func remove(ctx context.Context, w http.ResponseWriter, r *http.Request) error {
 		pending++
 		if pending >= maxPendingAcks {
 			if result = commit(); result != nil {
-				return false
+				return true, false
 			}
 		}
-		return true
+		return true, true
 	})
 
 	if visited == 0 && IsClientQueryError(traverseErr) {

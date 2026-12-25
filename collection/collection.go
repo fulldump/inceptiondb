@@ -386,22 +386,30 @@ func (c *Collection) Delete(id int64, wait bool) error {
 
 // DeleteDeferred deletes without waiting for durability, see Commit.
 func (c *Collection) DeleteDeferred(id int64) error {
+	_, _, err := c.DeleteIfDeferred(id, nil)
+	return err
+}
+
+// DeleteIfDeferred deletes the document only if it still exists and cond (nil:
+// always) accepts it, see PatchIfDeferred. It returns the deleted document;
+// ok is false when nothing was deleted.
+func (c *Collection) DeleteIfDeferred(id int64, cond func(data []byte) bool) (deleted []byte, ok bool, err error) {
 	mu := c.stripe(id)
 	mu.Lock()
 	defer mu.Unlock()
 
 	if c.closed {
-		return ErrCollectionClosed
+		return nil, false, ErrCollectionClosed
 	}
 
 	rec := c.records.Get(id)
-	if !rec.Active {
-		return nil // Ya está borrado o no existe
+	if !rec.Active || (cond != nil && !cond(rec.Data)) {
+		return nil, false, nil
 	}
 
 	// Journal first: if it fails, nothing has changed
 	if err := c.store.Append(stores.OpDelete, id, nil, false); err != nil {
-		return fmt.Errorf("journal write failed: %w", err)
+		return nil, false, fmt.Errorf("journal write failed: %w", err)
 	}
 
 	indexes := *c.indexes.Load()
@@ -415,7 +423,7 @@ func (c *Collection) DeleteDeferred(id int64) error {
 	mu.count.Add(-1)
 	mu.bytes.Add(-int64(len(rec.Data)))
 
-	return nil
+	return rec.Data, true, nil
 }
 
 // Recover lee el WAL y reconstruye el estado exacto de la base de datos
@@ -665,6 +673,50 @@ func (c *Collection) TraverseIndex(name string, options []byte, f func(id int64,
 		}
 		return f(id, data)
 	})
+	return nil
+}
+
+// TraverseIndexForUpdate is TraverseIndex for callbacks that write to the
+// collection. TraverseIndex holds the lock of the index while it calls f, and
+// a write that changes the index waits for that lock: forever, if f does it.
+// Here f runs without locks and is called once per document at most, even if
+// f moves it forward in the index.
+//
+// The index may change meanwhile: matches tells whether a document (its
+// current payload, see PatchIfDeferred) is still one the traversal looks for.
+func (c *Collection) TraverseIndexForUpdate(name string, options []byte, f func(id int64, data []byte, matches func(data []byte) bool) bool) error {
+	index, exists := (*c.indexes.Load())[name]
+	if !exists {
+		return newKindError(ErrIndexNotFound, nil, "index '%s' not found", name)
+	}
+
+	matches := func([]byte) bool { return true }
+	if m, ok := index.(indexMatcher); ok {
+		matches = m.matcher(options)
+	}
+	visit := func(id int64) bool {
+		data, ok := c.Get(id)
+		if !ok || !matches(data) {
+			return true
+		}
+		return f(id, data, matches)
+	}
+
+	if b, ok := index.(*IndexBtree); ok {
+		b.traverseUnlocked(options, visit)
+		return nil
+	}
+
+	var ids []int64
+	index.Traverse(options, func(id int64, _ []byte) bool {
+		ids = append(ids, id)
+		return true
+	})
+	for _, id := range ids {
+		if !visit(id) {
+			break
+		}
+	}
 	return nil
 }
 

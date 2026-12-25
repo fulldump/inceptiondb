@@ -152,6 +152,14 @@ func (idx *IndexPK) Traverse(optionsData []byte, f func(id int64, data []byte) b
 	}
 }
 
+func (idx *IndexPK) matcher(optionsData []byte) func(data []byte) bool {
+	key := string(optionsData)
+	return func(data []byte) bool {
+		current, err := idx.extractPK(data)
+		return err == nil && current == key
+	}
+}
+
 func (idx *IndexPK) GetType() string {
 	return "pk"
 }

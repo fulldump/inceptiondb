@@ -123,10 +123,26 @@ func (c *Collection) Patch(id int64, patch interface{}, wait bool) error {
 
 // PatchDeferred patches without waiting for durability, see Commit. It
 // returns the document after the patch.
-func (c *Collection) PatchDeferred(id int64, patch interface{}) ([]byte, error) { // nolint:gocyclo
+func (c *Collection) PatchDeferred(id int64, patch interface{}) ([]byte, error) {
+	patched, ok, err := c.PatchIfDeferred(id, patch, nil)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("row %d does not exist", id)
+	}
+	return patched, nil
+}
+
+// PatchIfDeferred patches the document only if it still exists and cond (nil:
+// always) accepts it. cond runs with the document locked: nothing changes it
+// between the check and the patch, so of several concurrent calls that move a
+// document out of their condition only one succeeds. ok is false when the
+// document was not patched. cond must not use the collection.
+func (c *Collection) PatchIfDeferred(id int64, patch interface{}, cond func(data []byte) bool) (patched []byte, ok bool, err error) {
 	plan, err := CompilePatch(patch)
 	if err != nil {
-		return nil, fmt.Errorf("compile patch: %w", err)
+		return nil, false, fmt.Errorf("compile patch: %w", err)
 	}
 
 	mu := c.stripe(id)
@@ -134,14 +150,20 @@ func (c *Collection) PatchDeferred(id int64, patch interface{}) ([]byte, error) 
 	defer mu.Unlock()
 
 	if c.closed {
-		return nil, ErrCollectionClosed
+		return nil, false, ErrCollectionClosed
 	}
 
 	rec := c.records.Get(id)
-	if !rec.Active {
-		return nil, fmt.Errorf("row %d does not exist", id)
+	if !rec.Active || (cond != nil && !cond(rec.Data)) {
+		return nil, false, nil
 	}
 
+	patched, err = c.patchLocked(id, rec, plan)
+	return patched, err == nil, err
+}
+
+// patchLocked patches an active record. The caller holds the stripe of id.
+func (c *Collection) patchLocked(id int64, rec Record, plan *PatchPlan) ([]byte, error) {
 	if plan.rawEligible {
 		if patched, changed, ok := plan.applyRaw(rec.Data); ok {
 			if !changed {

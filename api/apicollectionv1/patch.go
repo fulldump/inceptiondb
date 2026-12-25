@@ -62,20 +62,23 @@ func patch(ctx context.Context, w http.ResponseWriter, r *http.Request) error {
 
 	var result error
 	visited := 0
-	err = traverse(requestBody, col, func(id int64, payload []byte) bool {
-		visited++
-
-		updated, err := col.PatchDeferred(id, plan)
+	err = traverseForUpdate(requestBody, col, func(id int64, matches func([]byte) bool) (taken, next bool) {
+		updated, ok, err := col.PatchIfDeferred(id, plan, matches)
 		if err != nil {
+			visited++
 			// TODO: handle err??
 			// return err
-			return true // todo: OR return false?
+			return true, true // todo: OR return false?
 		}
+		if !ok {
+			return false, true // another request changed it first
+		}
+		visited++
 
 		if !durable {
 			wb.Write(updated)
 			wb.Write([]byte("\n"))
-			return true
+			return true, true
 		}
 
 		acks.Write(updated)
@@ -83,10 +86,10 @@ func patch(ctx context.Context, w http.ResponseWriter, r *http.Request) error {
 		pending++
 		if pending >= maxPendingAcks {
 			if result = commit(); result != nil {
-				return false
+				return true, false
 			}
 		}
-		return true
+		return true, true
 	})
 
 	if result != nil {
