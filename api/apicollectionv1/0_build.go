@@ -20,6 +20,7 @@ func BuildV1Collection(v1 *box.R, s service.Servicer) *box.R {
 			box.Get(getCollection),
 			box.ActionPost(insert),
 			box.ActionPost(find),
+			box.ActionPost(count),
 			box.ActionPost(remove),
 			box.ActionPost(patch),
 			box.ActionPost(dropCollection),
