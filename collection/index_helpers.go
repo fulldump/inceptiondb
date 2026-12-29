@@ -86,37 +86,21 @@ func indexReleaseSync(reserved []Index, id int64, fromData, toData []byte) {
 	}
 }
 
-func indexInsertFull(indexes map[string]Index, id int64, data []byte) (err error) {
-	rollbacks := make([]Index, 0, len(indexes))
-
-	defer func() {
-		if err == nil {
-			return
-		}
-		for _, index := range rollbacks {
-			index.Remove(id, data)
-		}
-	}()
-
-	for key, index := range indexes {
-		err = index.Add(id, data)
-		if err != nil {
-			return fmt.Errorf("index add '%s': %s", key, err.Error())
-		}
-		rollbacks = append(rollbacks, index)
+// indexInsertFull and indexRemoveFull replay the journal: every index takes the
+// document by itself, as when it was written. A document that does not fit in
+// one (without its field, and the index is not sparse) is still in the others:
+// taking it out of all of them would hide it, and free its unique values, just
+// because the collection was opened again.
+func indexInsertFull(indexes map[string]Index, id int64, data []byte) {
+	for _, index := range indexes {
+		index.Add(id, data)
 	}
-
-	return nil
 }
 
-func indexRemoveFull(indexes map[string]Index, id int64, data []byte) (err error) {
-	for key, index := range indexes {
-		err = index.Remove(id, data)
-		if err != nil {
-			return fmt.Errorf("index remove '%s': %s", key, err.Error())
-		}
+func indexRemoveFull(indexes map[string]Index, id int64, data []byte) {
+	for _, index := range indexes {
+		index.Remove(id, data)
 	}
-	return nil
 }
 
 type CreateIndexCommand struct {
